@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>CDD Viewer</title>
+<meta name="claude:search" content="A viewer for CANdela CDD diagnostic description files. Open a file to browse UDS services, request bytes, DTCs, data types, state groups and the raw XML, with search. The file is read in the browser.">
+<style>
+:root{color-scheme:light;--bg:#eef2f5;--panel:#fff;--ink:#142634;--mute:#5a6d7c;--line:#cfdae2;--sel:#d9e8f5;--sid:#ffc857;--did:#7fd1c3;--on:#142634;box-sizing:border-box;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;--bg:#101b24;--panel:#172631;--ink:#e3edf3;--mute:#94a9b8;--line:#2c4152;--sel:#24425a}}
+:root[data-theme=dark]{color-scheme:dark;--bg:#101b24;--panel:#172631;--ink:#e3edf3;--mute:#94a9b8;--line:#2c4152;--sel:#24425a}
+*{box-sizing:border-box}html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--ink);font:14px/1.45 'IBM Plex Sans',system-ui,sans-serif;display:flex;flex-direction:column}
+header,nav{display:flex;gap:8px;flex-wrap:wrap;align-items:center;padding:8px 12px}
+h1{font-size:18px;margin:0 auto 0 0}
+button,select,input,.file{font:inherit;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:4px;padding:5px 11px;cursor:pointer}
+input[type=search]{flex:1;min-width:140px;cursor:text}
+[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+:focus-visible{outline:2px solid #3b8ddd;outline-offset:1px}
+main{flex:1;min-height:0;display:grid;grid-template-columns:minmax(240px,36%) 1fr;gap:1px;background:var(--line);border-top:1px solid var(--line)}
+section{background:var(--panel);overflow:auto;padding:12px;min-width:0}
+@media(max-width:700px){main{grid-template-columns:1fr;grid-template-rows:45% 1fr}}
+details>div{margin-left:14px;border-left:1px solid var(--line);padding-left:4px}
+summary,.leaf{cursor:pointer;padding:2px 4px;border-radius:3px;overflow-wrap:anywhere}
+.leaf{padding-left:18px}.sel{background:var(--sel)}
+small{color:var(--mute)}
+h2{font-size:20px;margin:0 0 2px;overflow-wrap:anywhere}h3{font-size:14px;margin:18px 0 6px}
+.bytes{display:flex;flex-wrap:wrap;gap:4px;margin-top:12px}
+.byte{font:600 22px 'IBM Plex Mono',monospace;padding:6px 10px;background:var(--sid);color:var(--on);text-align:center;border-radius:3px}
+.byte+.byte{background:var(--did)}
+.byte span{display:block;font:11px 'IBM Plex Sans',sans-serif}
+.wrap{overflow-x:auto}table{border-collapse:collapse;width:100%}
+th,td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+.mono{font-family:'IBM Plex Mono',monospace}
+body.drag main{outline:3px dashed #3b8ddd;outline-offset:-6px}
+</style>
+</head>
+<body>
+<header>
+<h1>CDD Viewer</h1>
+<label class="file">Open CDD file <input id="file" type="file" accept=".cdd,.xml" hidden></label>
+<button id="demo">Load sample</button>
+<select id="lang" aria-label="Language"></select>
+</header>
+<nav id="tabs"><input id="q" type="search" placeholder="Search name, qualifier or hex" aria-label="Search"></nav>
+<main><section id="left"></section><section id="right"></section></main>
+<script>
+const $=id=>document.getElementById(id);
+let doc,ids,lang='en-US',view='Services',selected;
+const VIEWS=['Services','DTCs','Data types','States','XML'];
+const h=(tag,props={},...kids)=>{const e=Object.assign(document.createElement(tag),props);e.append(...kids.filter(k=>k!=null));return e};
+const kids=(el,...tags)=>[...el.children].filter(c=>!tags.length||tags.includes(c.tagName));
+const all=(el,tag)=>[...el.getElementsByTagName(tag)];
+const hex=(n,w=2)=>Number(n).toString(16).toUpperCase().padStart(w,'0');
+function tuv(el){if(!el)return'';const t=kids(el,'TUV');return (t.find(x=>x.getAttribute('xml:lang')===lang)||t[0]||{}).textContent||''}
+const qual=el=>(kids(el,'QUAL')[0]||{}).textContent||'';
+const name=el=>tuv(kids(el,'NAME')[0])||qual(el)||(kids(el,'SHORTCUTNAME')[0]?tuv(kids(el,'SHORTCUTNAME')[0]):'')||el.tagName;
+const ref=(el,a)=>el&&ids.get(el.getAttribute(a));
+
+function sid(svc){
+  const p=ref(ref(svc,'tmplref'),'tmplref');if(!p)return null;
+  const c=all(p,'REQ').flatMap(r=>all(r,'CONSTCOMP')).find(x=>x.hasAttribute('v'));
+  if(c)return Number(c.getAttribute('v'));
+  const m=name(p).match(/\$([0-9a-f]{2})/i);return m?parseInt(m[1],16):null;
+}
+function requestBytes(svc){
+  const s=sid(svc);if(s==null)return[];
+  const out=[[hex(s),'Service ID']];
+  const inst=svc.parentElement;
+  for(const v of all(inst,'STATICVALUE')){
+    if(!v.hasAttribute('v'))continue;
+    const r=ref(v,'shstaticref'),type=ref(r,'dtref'),cv=type&&all(type,'CVALUETYPE')[0];
+    const n=Number(v.getAttribute('v')),len=cv?Math.ceil(cv.getAttribute('bl')/8):(n>255?2:1);
+    const label=r?name(r):'Static value';
+    (hex(n,len*2).match(/../g)||[]).forEach(b=>out.push([b,label]));
+  }
+  return out;
+}
+function table(head,rows){
+  return h('div',{className:'wrap'},h('table',{},h('tr',{},...head.map(x=>h('th',{textContent:x}))),
+    ...rows.map(r=>h('tr',{},...r.map(x=>h('td',{textContent:x??''}))))));
+}
+function show(el){
+  const R=$('right');R.replaceChildren(h('h2',{textContent:name(el)}),h('small',{textContent:el.tagName+(qual(el)?', '+qual(el):'')}));
+  if(el.tagName==='SERVICE'){
+    const b=requestBytes(el);
+    R.append(h('h3',{textContent:'Request'}),b.length?h('div',{className:'bytes'},...b.map(([v,l])=>h('div',{className:'byte'},v,h('span',{textContent:l})))):h('p',{textContent:'No service ID found in the template. Check the XML tab.'}));
+  }
+  const scope=el.tagName==='SERVICE'?el.parentElement:el;
+  if(['SERVICE','DIAGINST'].includes(el.tagName)){
+    const d=all(scope,'DATAOBJ');
+    if(d.length)R.append(h('h3',{textContent:'Data parameters'}),table(['Name','Qualifier','Data type','Bits'],d.map(o=>{const t=ref(o,'dtref'),c=t&&all(t,'CVALUETYPE')[0];return[name(o),qual(o),t?name(t):'',c?c.getAttribute('bl'):'']})));
+  }
+  if(el.attributes.length)R.append(h('h3',{textContent:'Attributes'}),table(['Attribute','Value'],[...el.attributes].map(a=>[a.name,a.value])));
+  const own=[...el.childNodes].filter(n=>n.nodeType===3).map(n=>n.data).join('').trim();
+  if(own)R.append(h('h3',{textContent:'Text'}),h('p',{textContent:own}));
+}
+function pick(el,row){selected?.classList.remove('sel');(selected=row).classList.add('sel');show(el)}
+const childrenOf=el=>view==='XML'?kids(el):kids(el,'VAR','DIAGCLASS','DIAGINST','SERVICE');
+function label(el){
+  if(view==='XML')return[el.tagName+' ',h('small',{textContent:kids(el,'NAME','QUAL').length?name(el):''})];
+  const s=el.tagName==='SERVICE'?sid(el):null;
+  return[s!=null?h('span',{className:'mono',textContent:hex(s)+' '}):null,name(el)];
+}
+function node(el,open){
+  if(!childrenOf(el).length){const d=h('div',{className:'leaf',tabIndex:0},...label(el));d.onclick=()=>pick(el,d);d.onkeydown=e=>e.key==='Enter'&&d.click();return d}
+  const s=h('summary',{},...label(el)),box=h('div'),d=h('details',{},s,box);
+  const fill=()=>{if(!box.firstChild)box.append(...childrenOf(el).map(c=>node(c)))};
+  s.onclick=()=>pick(el,s);d.ontoggle=()=>d.open&&fill();
+  if(open){fill();d.open=true}
+  return d;
+}
+function render(){
+  const L=$('left'),R=$('right'),q=$('q').value.trim().toLowerCase();
+  L.replaceChildren();R.replaceChildren();
+  if(!doc){L.append(h('p',{textContent:'Open a .cdd file, drop it here, or load the sample. The file stays in your browser.'}));return}
+  const match=a=>!q||a.join(' ').toLowerCase().includes(q);
+  if(view==='Services'||view==='XML'){
+    const roots=view==='XML'?[doc.documentElement]:all(doc,'ECU');
+    if(q){
+      const hits=roots.flatMap(r=>[r,...r.getElementsByTagName('*')])
+        .filter(e=>view==='XML'||['VAR','DIAGCLASS','DIAGINST','SERVICE'].includes(e.tagName))
+        .filter(e=>match([e.tagName,name(e),qual(e),e.getAttribute('v')||'',e.tagName==='SERVICE'?requestBytes(e).map(b=>b[0]).join(''):'']));
+      L.append(h('small',{textContent:hits.length+' matches'+(hits.length>300?', showing 300':'')}),
+        ...hits.slice(0,300).map(e=>{const d=h('div',{className:'leaf',tabIndex:0},...label(e),h('small',{textContent:' in '+name(e.parentElement||e)}));d.onclick=()=>pick(e,d);return d}));
+    }else L.append(...roots.map(r=>node(r,true)));
+    if(!roots.length)L.append(h('p',{textContent:'No ECU element found. Use the XML tab to inspect the file.'}));
+    return;
+  }
+  let head,rows;
+  if(view==='DTCs'){
+    head=['Code (hex)','Description'];
+    rows=all(doc,'RECORD').filter(r=>r.hasAttribute('v')).map(r=>[hex(r.getAttribute('v'),6),tuv(kids(r,'TEXT')[0])]);
+  }else if(view==='Data types'){
+    head=['Name','Kind','Bits','Values or scaling'];
+    rows=all(doc,'DATATYPES').flatMap(d=>kids(d)).map(t=>{const c=all(t,'CVALUETYPE')[0];
+      const map=all(t,'TEXTMAP').map(m=>m.getAttribute('s')+(m.getAttribute('e')!==m.getAttribute('s')?'–'+m.getAttribute('e'):'')+' = '+tuv(kids(m,'TEXT')[0]));
+      const comp=all(t,'COMP').map(m=>[...m.attributes].map(a=>a.name+'='+a.value).join(' '));
+      return[name(t),t.tagName,c?c.getAttribute('bl'):'',[...map,...comp].join('; ')]});
+  }else{
+    head=['State group','State','Qualifier'];
+    rows=all(doc,'STATEGROUP').flatMap(g=>all(g,'STATE').map(s=>[name(g),name(s),qual(s)]));
+  }
+  rows=rows.filter(match);
+  R.append(rows.length?table(head,rows.slice(0,1000)):h('p',{textContent:'Nothing found. Clear the search or check the XML tab.'}));
+  L.append(h('p',{textContent:rows.length+' entries'+(rows.length>1000?', showing 1000. Search to narrow down.':'')}));
+}
+function load(text){
+  const x=new DOMParser().parseFromString(text,'application/xml');
+  if(x.querySelector('parsererror')){doc=null;render();$('left').append(h('p',{textContent:'This file is not valid XML. Export it again as .cdd and retry.'}));return}
+  doc=x;ids=new Map(all(x,'*').filter(e=>e.hasAttribute('id')).map(e=>[e.getAttribute('id'),e]));
+  const langs=[...new Set(all(x,'TUV').map(t=>t.getAttribute('xml:lang')).filter(Boolean))];
+  lang=langs.includes('en-US')?'en-US':langs[0];
+  $('lang').replaceChildren(...langs.map(l=>h('option',{textContent:l,selected:l===lang})));
+  $('q').value='';render();
+}
+async function open(f){
+  if(!f)return;
+  const buf=await f.arrayBuffer();
+  const enc=(new TextDecoder('latin1').decode(buf.slice(0,200)).match(/encoding=["']([\w-]+)/)||[])[1];
+  let dec;try{dec=new TextDecoder(enc||'utf-8')}catch{dec=new TextDecoder()}
+  load(dec.decode(buf));
+}
+const T=(v,n)=>`<NAME><TUV xml:lang="en-US">${n}</TUV></NAME><QUAL>${v}</QUAL>`;
+const SAMPLE=`<CANDELA><ECUDOC>
+<PROTOCOLSERVICES><PROTOCOLSERVICE id="p22">${T('RDBI','($22) ReadDataByIdentifier')}<REQ><CONSTCOMP bl="8" v="34"/></REQ></PROTOCOLSERVICE></PROTOCOLSERVICES>
+<DCLTMPLS><DCLTMPL id="c">${T('Ident','Identification')}<DCLSRVTMPL id="s" tmplref="p22">${T('Read','Read')}</DCLSRVTMPL></DCLTMPL></DCLTMPLS>
+<DATATYPES><IDENT id="a">${T('Ascii17','ASCII 17 bytes')}<CVALUETYPE bl="136"/></IDENT><IDENT id="d">${T('Did','DID')}<CVALUETYPE bl="16"/></IDENT></DATATYPES>
+<ECU>${T('DemoECU','Demo ECU')}<VAR>${T('Base','Base variant')}<DIAGCLASS>${T('Ident','Identification')}<DIAGINST>${T('VIN','Vehicle identification number')}<SERVICE tmplref="s">${T('VIN_Read','Read VIN')}</SERVICE><SIMPLECOMPCONT><DATAOBJ dtref="a">${T('VIN','VIN')}</DATAOBJ></SIMPLECOMPCONT><STATICCOMP><STATICVALUE v="61840"/></STATICCOMP></DIAGINST></DIAGCLASS></VAR></ECU>
+<RECORDDT>${T('DTC','DTCs')}<RECORD v="10486017"><TEXT><TUV xml:lang="en-US">Sample fault: antenna circuit open</TUV></TEXT></RECORD></RECORDDT>
+<STATEGROUPS><STATEGROUP>${T('Session','Session')}<STATE>${T('Default','Default session')}</STATE><STATE>${T('Extended','Extended session')}</STATE></STATEGROUP></STATEGROUPS>
+</ECUDOC></CANDELA>`;
+VIEWS.forEach(v=>{const b=h('button',{textContent:v});b.setAttribute('aria-pressed',v===view);b.onclick=()=>{view=v;document.querySelectorAll('nav button').forEach(x=>x.setAttribute('aria-pressed',x===b));render()};$('tabs').insertBefore(b,$('q'))});
+$('file').onchange=e=>{open(e.target.files[0]);e.target.value=''};
+$('demo').onclick=()=>load(SAMPLE);
+$('lang').onchange=e=>{lang=e.target.value;render()};
+let timer;$('q').oninput=()=>{clearTimeout(timer);timer=setTimeout(render,250)};
+addEventListener('dragover',e=>{e.preventDefault();document.body.classList.add('drag')});
+addEventListener('dragleave',e=>e.relatedTarget||document.body.classList.remove('drag'));
+addEventListener('drop',e=>{e.preventDefault();document.body.classList.remove('drag');open(e.dataTransfer.files[0])});
+render();
+</script>
+</body>
+</html>
